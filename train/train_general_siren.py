@@ -293,7 +293,7 @@ def objective(trial, X_train, y_train, train_dataset_ids, input_dim, device, n_f
         fold_val_dataset_ids = train_dataset_ids[val_idx]
 
         model = AdaptiveMLPClassifier(input_dim, layer_dims, dropout_rates).to(device)
-        fold_val_f1 = train_model(model, X_fold_train, y_fold_train, X_fold_val, y_fold_val, fold_val_dataset_ids, lr, batch_size, epochs=100, device=device, trial=None, use_gpu_data=use_gpu_data)
+        fold_val_f1 = train_model(model, X_fold_train, y_fold_train, X_fold_val, y_fold_val, fold_val_dataset_ids, lr, batch_size, epochs=10, device=device, trial=None, use_gpu_data=use_gpu_data)
         fold_val_f1s.append(fold_val_f1)
         del model, X_fold_train, y_fold_train, X_fold_val, y_fold_val, fold_val_dataset_ids
         torch.cuda.empty_cache()
@@ -331,7 +331,7 @@ def train_final_model(X_train, y_train, X_val, y_val, val_dataset_ids, X_test, y
     print(f"\nTraining final model with best hyperparameters...")
     batch_size = 8192
     if use_val and len(X_val) > 0:
-        val_f1 = train_model(model, X_train, y_train, X_val, y_val, val_dataset_ids, lr=best_params['lr'], batch_size=batch_size, epochs=256, device=device, show_progress=True, use_gpu_data=use_gpu_data)
+        val_f1 = train_model(model, X_train, y_train, X_val, y_val, val_dataset_ids, lr=best_params['lr'], batch_size=batch_size, epochs=20, device=device, show_progress=True, use_gpu_data=use_gpu_data)
     else:
         from torch.amp import GradScaler
         optimizer = optim.Adam(model.parameters(), lr=best_params['lr'], weight_decay=1e-4)
@@ -387,7 +387,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", type=str, default="qwen3-0.6b")
     parser.add_argument("--datasets", type=str, nargs="+", required=True)
-    parser.add_argument("--batch_size", type=int, default=32)
+    parser.add_argument("--batch_size", type=int, default=8)
     parser.add_argument("--c_values", type=float, nargs="+", default=[50.0, 100.0, 200.0])
     parser.add_argument("--pooling_types", type=str, nargs="+", default=["residual_mean"])
     parser.add_argument("--thresholds", type=float, nargs="+", default=[0.6, 0.8])
@@ -407,13 +407,42 @@ def main():
     print("\n[1/3] Extracting representations...")
     all_reps = extract_all_representations(args.model, args.datasets, args.device, args.batch_size, args.pooling_types, args.val_ratio)
 
-    print("\n[2/3] Training sparse probes...")
-    best_probes = train_probes(all_reps["train"]["representations"], all_reps["train"]["labels"], all_reps["validation"]["representations"], all_reps["validation"]["labels"], all_reps["validation"]["dataset_ids"], all_reps["test"]["representations"], all_reps["test"]["labels"], all_reps["test"]["dataset_ids"], all_reps["train"]["num_layers"], args.c_values, args.pooling_types, device)
+    probe_path = f"probes/{args.model}_general_probes.pkl"
+
+    if os.path.exists(probe_path):
+      print(f"\nLoading existing probes from {probe_path}")
+      with open(probe_path, "rb") as f:
+        saved = pickle.load(f)
+      best_probes = saved["best_probes"]
+
+    else:
+     print("\n[2/3] Training sparse probes...")
+     best_probes = train_probes(
+        all_reps["train"]["representations"],
+        all_reps["train"]["labels"],
+        all_reps["validation"]["representations"],
+        all_reps["validation"]["labels"],
+        all_reps["validation"]["dataset_ids"],
+        all_reps["test"]["representations"],
+        all_reps["test"]["labels"],
+        all_reps["test"]["dataset_ids"],
+        all_reps["train"]["num_layers"],
+        args.c_values,
+        args.pooling_types,
+        device
+    )
 
     os.makedirs("probes", exist_ok=True)
-    probe_path = f"probes/{args.model}_general_probes.pkl"
     with open(probe_path, "wb") as f:
-        pickle.dump({"best_probes": best_probes, "model": args.model, "dataset": "general"}, f)
+        pickle.dump(
+            {
+                "best_probes": best_probes,
+                "model": args.model,
+                "dataset": "general"
+            },
+            f
+        )
+
     print(f"\nSaved probes to {probe_path}")
 
     print("\n[3/3] Training final MLP with neuron aggregation...")

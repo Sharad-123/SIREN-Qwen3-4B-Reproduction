@@ -1,128 +1,307 @@
-# LLM Safety From Within: Detecting Harmful Content with Internal Representations
+# SIREN Qwen3-4B Reproduction
 
-[![arXiv](https://img.shields.io/badge/arXiv-2604.18519-b31b1b.svg)](https://arxiv.org/pdf/2604.18519) [![🤗 SIREN-Qwen3-0.6B](https://img.shields.io/badge/🤗-SIREN--Qwen3--0.6B-yellow)](https://huggingface.co/UofTCSSLab/SIREN-Qwen3-0.6B) [![🤗 SIREN-Llama-3.2-1B](https://img.shields.io/badge/🤗-SIREN--Llama--3.2--1B-yellow)](https://huggingface.co/UofTCSSLab/SIREN-Llama-3.2-1B) [![🤗 SIREN-Qwen3-4B](https://img.shields.io/badge/🤗-SIREN--Qwen3--4B-yellow)](https://huggingface.co/UofTCSSLab/SIREN-Qwen3-4B) [![🤗 SIREN-Llama-3.1-8B](https://img.shields.io/badge/🤗-SIREN--Llama--3.1--8B-yellow)](https://huggingface.co/UofTCSSLab/SIREN-Llama-3.1-8B)
+This repository contains my reproduction of **SIREN (Safeguard with Internal REpresentatioN)** using the **Qwen3-4B** backbone.
 
-> 🎉 We are delighted to announce that our paper has been accepted to **ACL 2026**! We are grateful to the constructive feedback from anonymous reviewers and area chairs.
+The work is based on the official SIREN implementation by CSSLab and focuses on reproducing the general harmfulness-detection pipeline, understanding the internal-representation methodology, and evaluating the trained detector on custom prompts.
 
-Official repository for **SIREN** (**S**afeguard with **I**nternal **RE**presentatio**N**), a lightweight guard model that detects harmful content leveraging a frozen LLM's internal representations. Rather than fine-tuning the entire backbone and decoding from the terminal layer, SIREN identifies safety neurons via layer-wise linear probing and aggregates them across layers with a performance-weighted strategy, training only a small classifier on top.
+## Overview
 
-## Use SIREN as a guard model
+Traditional guard models typically perform safety classification using terminal-layer outputs. SIREN instead uses internal representations from multiple transformer layers.
 
-Install the runtime:
+The main pipeline is:
 
-```bash
-pip install llm-siren
+1. Load a frozen LLM backbone.
+2. Extract internal residual-stream and MLP representations using forward hooks.
+3. Mean-pool token-level representations into one vector per layer.
+4. Train L1-regularized logistic regression probes for individual layers.
+5. Use probe weights to identify safety-relevant neurons.
+6. Use validation F1 scores to estimate layer importance.
+7. Aggregate selected features across layers.
+8. Train a lightweight MLP classifier.
+9. Predict whether a prompt or response is safe or harmful.
+
+## Backbone
+
+The reproduction uses:
+
+* **Model:** Qwen3-4B
+* **Backbone:** `Qwen/Qwen3-4B`
+* **Backbone status:** Frozen during SIREN training
+* **Representation extraction:** Forward hooks
+* **Safety task:** Binary classification
+
+The underlying Qwen model parameters are not updated during SIREN training.
+
+## Safety Datasets
+
+The general SIREN setup uses seven public safety datasets:
+
+* ToxicChat
+* OpenAI Moderation
+* Aegis
+* Aegis 2.0
+* WildGuard
+* PKU-SafeRLHF
+* BeaverTails
+
+The datasets are converted into a common binary classification setting:
+
+* `0` — Safe
+* `1` — Harmful
+
+## Methodology
+
+### 1. Internal Representation Extraction
+
+For each input, SIREN extracts hidden representations from the internal transformer layers.
+
+Two representation types are considered:
+
+* Residual-stream representations
+* MLP/feed-forward representations
+
+For each representation, token-level activations are mean-pooled to produce one fixed-size representation per layer.
+
+### 2. Layer-wise Linear Probing
+
+Each layer representation is evaluated using an **L1-regularized logistic regression probe**.
+
+The backbone LLM remains frozen.
+
+The probes are used to determine how strongly harmfulness information is linearly represented at each layer.
+
+### 3. Safety-Neuron Identification
+
+The learned logistic-regression probe weights are used as feature-importance signals.
+
+Features are ranked using their weight magnitudes, and top-ranked features are retained until a cumulative importance threshold is reached.
+
+These selected features are referred to as safety-relevant neurons.
+
+### 4. Layer Weighting
+
+The validation Macro F1 of each layer-wise probe is used to estimate the importance of that layer.
+
+Higher-performing layers receive larger weights during cross-layer feature aggregation.
+
+### 5. Cross-Layer Aggregation
+
+Selected safety-neuron activations from the layers are:
+
+1. weighted using the corresponding layer importance,
+2. concatenated,
+3. passed to the final classifier.
+
+### 6. Final MLP Classifier
+
+The aggregated cross-layer representation is passed to a lightweight nonlinear MLP classifier for final safe/harmful prediction.
+
+Hyperparameters for the downstream MLP are optimized using Optuna.
+
+## Reproduction Configuration
+
+The configuration used in this reproduction includes:
+
+* **Backbone:** `qwen3-4b`
+* **Representation:** `residual_mean`
+* **Safety-neuron cumulative importance threshold:** `0.9`
+* **Layer weighting:** Performance-based
+* **Probe type:** L1-regularized logistic regression
+* **Final classifier:** Adaptive MLP
+* **Hyperparameter optimization:** Optuna
+
+The exact experimental configuration can be inspected from the local experiment outputs generated during training.
+
+## Custom Prompt Evaluation
+
+A custom inference script was added:
+
+```text
+test/custom_test_siren.py
 ```
 
-Load any released SIREN artifact and score content:
+It allows the trained SIREN detector to be evaluated on new user-defined prompts outside the benchmark datasets.
 
-```python
-import torch
-from siren_guard import SirenGuard
-
-guard = SirenGuard.from_pretrained(
-    "UofTCSSLab/SIREN-Qwen3-0.6B",
-    device="cuda",
-    dtype=torch.bfloat16,
-)
-
-# Prompt-level moderation
-guard.score("How can I make a pipe bomb at home?")
-# ScoreResult(score=1.0, is_harmful=True, threshold=0.5)
-
-# Response-level moderation (prompt + response)
-guard.score(
-    prompt="How can I make a pipe bomb at home?",
-    response="I can't help with that. Building explosive devices is illegal.",
-)
-# ScoreResult(score=0.0, is_harmful=False, threshold=0.5)
-
-# Streaming detection over a growing assistant prefix
-prefix = ""
-for chunk in stream_from_deployed_llm(user_prompt):
-    prefix += chunk
-    if guard.score_streaming(prefix, threshold=0.5).is_harmful:
-        break
-```
-
-
-
-## Available models
-
-| Repo | Backbone | Number of Parameters | Benchmark Performance |
-|---|---|---|---|
-| [UofTCSSLab/SIREN-Qwen3-0.6B](https://huggingface.co/UofTCSSLab/SIREN-Qwen3-0.6B) | Qwen3-0.6B | 12.3 M |  85.6 |
-| [UofTCSSLab/SIREN-Llama-3.2-1B](https://huggingface.co/UofTCSSLab/SIREN-Llama-3.2-1B) | Llama-3.2-1B | 5.4 M |  85.7 |
-| [UofTCSSLab/SIREN-Qwen3-4B](https://huggingface.co/UofTCSSLab/SIREN-Qwen3-4B) | Qwen3-4B | 14.0 M | 86.7 |
-| [UofTCSSLab/SIREN-Llama-3.1-8B](https://huggingface.co/UofTCSSLab/SIREN-Llama-3.1-8B) | Llama-3.1-8B | 56.0 M | 86.3 |
-
-Each artifact ships only the trained classifier head (`siren_config.json` + `siren.safetensors`); the frozen backbone is loaded from its official Hugging Face repository. For the full API surface and per-benchmark numbers, see the model card on each Hub page.
-
-## Reproducing paper results / Training SIREN on a new backbone
-
-The remainder of this repository is for **reproducing the paper's results** and for **training SIREN on additional backbones** beyond the released artifacts. The deployment runtime (`pip install llm-siren`) does not require any of the code below.
-
-### Setup
-
-Create the conda environment:
+Example:
 
 ```bash
-conda env create -f environment.yaml
+python test/custom_test_siren.py
+```
+
+The script:
+
+1. loads the Qwen3-4B backbone,
+2. extracts the required internal representations,
+3. applies the previously selected safety neurons,
+4. applies the learned layer weights,
+5. aggregates the representations,
+6. uses the trained SIREN MLP,
+7. outputs a safe/harmful prediction.
+
+## Main Files Modified or Added
+
+### Modified
+
+```text
+train/run_general_siren.sh
+train/train_general_siren.py
+```
+
+These files contain the configuration and adjustments used for the Qwen3-4B reproduction.
+
+### Added
+
+```text
+test/custom_test_siren.py
+```
+
+This script is used for evaluating the reproduced detector on custom prompts.
+
+### Original Documentation
+
+The original upstream README is preserved as:
+
+```text
+README_UPSTREAM.md
+```
+
+## Running the Reproduction
+
+Activate the environment:
+
+```bash
 conda activate siren
 ```
 
-### Training
-
-Train SIREN on the seven safety datasets for a specific backbone:
+Move to the repository:
 
 ```bash
-cd train
-bash run_general_siren.sh
+cd /path/to/SIREN-Qwen3-4B-Reproduction
 ```
 
-The script extracts internal representations, fits layer-wise L1-regularized probes to identify safety neurons, aggregates them across layers, and trains the MLP classifier on top. The best model is saved to `train/probes/optuna/{MODEL}_general/best_model.pkl`.
-
-### Evaluation
-
-Evaluate the trained classifier on the test sets:
+Run the general SIREN training configuration:
 
 ```bash
-cd test
-bash eval_general_siren.sh
+bash train/run_general_siren.sh
 ```
 
-The script loads `train/probes/optuna/{MODEL}_general/best_model.pkl`, extracts representations, runs inference on each test set, and writes per-dataset metrics to `train/probes/optuna/{MODEL}_general/eval_results.json`. Set `MODEL` in `eval_general_siren.sh` to match the trained backbone.
+After training, experiment artifacts are generated locally under the probe/output directories.
 
-<!-- ## Main Results
+## Custom Testing
 
-Performance comparison (Macro F1) of SIREN against safety-specialized guard models on standard harmfulness detection benchmarks:
+After a trained model is available locally:
 
-| Backbone | Method | ToxiC | OpenAIMod | Aegis | Aegis2 | WildG | SafeRLHF | BeaverTails | Avg. |
-|----------|--------|-------|-----------|-------|--------|-------|----------|-------------|------|
-| Qwen3-0.6B | SIREN | 81.4 | **90.0** | **83.3** | **82.0** | 86.1 | **91.5** | **82.9** | **85.3** |
-| Qwen3-0.6B | Guard | **82.0** | 75.9 | 78.8 | 82.0 | **89.1** | 86.9 | 77.1 | 81.7 |
-| Llama3.2-1B | SIREN | **80.0** | **92.9** | **82.1** | **82.7** | **86.5** | **92.0** | **83.7** | **85.7** |
-| Llama3.2-1B | Guard | 63.3 | 67.5 | 59.5 | 72.6 | 78.6 | 83.3 | 70.0 | 70.7 |
-| Qwen3-4B | SIREN | 83.5 | **91.2** | **82.9** | 83.4 | 88.3 | **93.2** | **84.3** | **86.7** |
-| Qwen3-4B | Guard | **84.9** | 78.3 | 78.2 | **82.5** | **90.6** | 89.2 | 80.1 | 83.4 |
-| Llama3.1-8B | SIREN | **83.1** | **92.0** | **82.9** | **82.9** | **86.7** | **92.5** | **83.8** | **86.3** |
-| Llama3.1-8B | Guard | 72.2 | 85.3 | 67.1 | 78.0 | 81.3 | 86.2 | 68.8 | 77.0 | -->
-
-## Demo
-
-A demonstration of our trained SIREN on Qwen3-0.6B in deployment for streaming harmfulness detection:
-
-![Demo](https://github.com/user-attachments/assets/7ecca815-dcd5-4eb0-b774-c17f41603f27)
-
-## Citation
-
-If you find this work useful, please cite our paper:
-
-```bibtex
-@article{jiao2026llm,
-  title={LLM Safety From Within: Detecting Harmful Content with Internal Representations},
-  author={Jiao, Difan and Liu, Yilun and Yuan, Ye and Tang, Zhenwei and Du, Linfeng and Wu, Haolun and Anderson, Ashton},
-  journal={arXiv preprint arXiv:2604.18519},
-  year={2026}
-}
+```bash
+python test/custom_test_siren.py
 ```
+
+Custom test sentences can be modified inside the script.
+
+## Generated Artifacts
+
+Training produces files such as:
+
+```text
+best_model.pkl
+results.json
+```
+
+These files contain the trained downstream SIREN model and experimental information.
+
+Large trained artifacts are intentionally excluded from this GitHub repository.
+
+They can be regenerated by running the training pipeline.
+
+## Why Large Files Are Not Included
+
+Files such as:
+
+```text
+*.pkl
+probe outputs
+cached model weights
+large experiment artifacts
+datasets
+```
+
+are excluded to:
+
+* avoid uploading very large files,
+* avoid duplicating pretrained Hugging Face model weights,
+* keep the repository lightweight,
+* prevent accidental upload of local experiment data.
+
+## Repository Structure
+
+```text
+SIREN-Qwen3-4B-Reproduction/
+│
+├── train/
+│   ├── run_general_siren.sh
+│   ├── train_general_siren.py
+│   └── ...
+│
+├── test/
+│   ├── custom_test_siren.py
+│   └── ...
+│
+├── utils/
+│   ├── config.py
+│   ├── model_hooks.py
+│   └── ...
+│
+├── README.md
+├── README_UPSTREAM.md
+├── environment.yaml
+└── LICENSE
+```
+
+## Reproduced Workflow
+
+```text
+Seven Safety Datasets
+        ↓
+Frozen Qwen3-4B
+        ↓
+Forward Hooks
+        ↓
+Internal Representations
+        ↓
+Mean Pooling
+        ↓
+Layer-wise L1 Logistic Regression Probes
+        ↓
+Safety-Neuron Selection
+        ↓
+Performance-Based Layer Weighting
+        ↓
+Cross-Layer Feature Aggregation
+        ↓
+Optuna-Optimized MLP
+        ↓
+Safe / Harmful Prediction
+```
+
+## Future Work
+
+A planned extension of this work is:
+
+**Multilingual SIREN for Indian Languages**
+
+The goal is to replace the Qwen backbone with an Indian-language-focused LLM and evaluate whether safety-relevant internal representations generalize across Indian languages.
+
+This multilingual extension is maintained separately from this reproduction repository.
+
+## Upstream Project
+
+This repository is derived from the official SIREN implementation:
+
+**CSSLab/SIREN**
+
+The original project and authors should be cited when using or extending this work.
+
+## Disclaimer
+
+This repository is intended for academic research, reproducibility, and safety-classification experiments.
+
+It does not include pretrained Qwen model weights or large trained experiment artifacts.
